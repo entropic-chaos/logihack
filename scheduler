@@ -1,0 +1,192 @@
+import datetime
+import json
+import time
+import threading
+import winsound
+from plyer import notification
+import ollama
+import os
+
+
+# ---------- Core Scheduling Logic ----------
+
+class ScheduleItem:
+    def __init__(self, title, time):
+        self.title = title
+        self.time = time
+
+    def __str__(self):
+        return f"{self.title} at {self.time.strftime('%Y-%m-%d %H:%M:%S')}"
+
+
+class Meeting(ScheduleItem):
+    def __init__(self, title, participants, meeting_time, reminder_offset=None):
+        super().__init__(title, meeting_time)
+        self.participants = participants or []
+        self.reminder_offset = reminder_offset or 0
+        self.reminder_time = (
+            meeting_time - datetime.timedelta(minutes=self.reminder_offset)
+            if self.reminder_offset > 0
+            else None
+        )
+
+    def notify_meeting(self):
+        text = f"Meeting '{self.title}' with {', '.join(self.participants)}"
+        print(f"\n📅 {text} "
+              f"(at {datetime.datetime.now().strftime('%H:%M:%S')})")
+        winsound.Beep(1000, 500)
+        notification.notify(
+            title="📅 Meeting Starting Now!",
+            message=text,
+            timeout=10
+        )
+
+    def notify_reminder(self):
+        text = f"Upcoming meeting '{self.title}' at {self.time.strftime('%H:%M:%S')}"
+        print(f"\n🔔 Reminder: {text}")
+        winsound.Beep(700, 400)
+        notification.notify(
+            title="🔔 Meeting Reminder",
+            message=text,
+            timeout=10
+        )
+
+    def to_dict(self):
+        return {
+            "title": self.title,
+            "participants": self.participants,
+            "meeting_time": self.time.strftime("%Y-%m-%d %H:%M"),
+            "reminder_offset": self.reminder_offset
+        }
+
+    @staticmethod
+    def from_dict(data):
+        meeting_time = datetime.datetime.strptime(data["meeting_time"], "%Y-%m-%d %H:%M")
+        return Meeting(
+            data["title"],
+            data.get("participants", []),
+            meeting_time,
+            data.get("reminder_offset", 0)
+        )
+
+
+class Scheduler:
+    def __init__(self, save_file="schedule.json"):
+        self.items = []
+        self.save_file = save_file
+        self._load_schedule()
+
+    def add_meeting(self, title, participants, meeting_time, reminder_offset=None):
+        meeting = Meeting(title, participants, meeting_time, reminder_offset)
+        self.items.append(meeting)
+        self._save_schedule()
+
+        # Start background threads
+        threading.Thread(target=self._wait_and_notify_meeting, args=(meeting,), daemon=True).start()
+        if meeting.reminder_time and meeting.reminder_time < meeting_time:
+            threading.Thread(target=self._wait_and_notify_reminder_meeting, args=(meeting,), daemon=True).start()
+
+    def _wait_and_notify_meeting(self, meeting):
+        while datetime.datetime.now() < meeting.time:
+            time.sleep(1)
+        meeting.notify_meeting()
+
+    def _wait_and_notify_reminder_meeting(self, meeting):
+        while datetime.datetime.now() < meeting.reminder_time:
+            time.sleep(1)
+        meeting.notify_reminder()
+
+    def show_schedule(self):
+        if not self.items:
+            print("No scheduled items.")
+        else:
+            print("\n🗓️ Scheduled Items:")
+            for i, item in enumerate(self.items, start=1):
+                print(f"{i}. {item}")
+
+    # ---------- Persistence ----------
+
+    def _save_schedule(self):
+        data = [item.to_dict() for item in self.items]
+        with open(self.save_file, "w") as f:
+            json.dump(data, f, indent=2)
+        print(f"💾 Schedule saved to {self.save_file}")
+
+    def _load_schedule(self):
+        if os.path.exists(self.save_file):
+            with open(self.save_file, "r") as f:
+                data = json.load(f)
+                for entry in data:
+                    meeting = Meeting.from_dict(entry)
+                    if meeting.time > datetime.datetime.now():
+                        self.items.append(meeting)
+                        # Restart timers for future meetings
+                        threading.Thread(target=self._wait_and_notify_meeting, args=(meeting,), daemon=True).start()
+                        if meeting.reminder_time and meeting.reminder_time < meeting.time:
+                            threading.Thread(target=self._wait_and_notify_reminder_meeting, args=(meeting,), daemon=True).start()
+            if self.items:
+                print(f"✅ Loaded {len(self.items)} scheduled meeting(s) from {self.save_file}.")
+            else:
+                print("No upcoming meetings found.")
+        else:
+            print("No saved schedule found.")
+
+
+# ---------- Gemma 1B Integration via Ollama ----------
+
+def parse_meeting_with_gemma(user_text):
+    """
+    Use Gemma 1B (via Ollama) to extract structured scheduling info
+    from a natural-language request.
+    """
+    prompt = f"""
+You are a meeting scheduler. Extract structured info from the user request below.
+
+USER REQUEST: "{user_text}"
+
+Respond ONLY in JSON with keys:
+"title" (string),
+"participants" (list of names),
+"meeting_time" (string, format "YYYY-MM-DD HH:MM", 24-hour clock),
+"reminder_offset" (integer, minutes before meeting).
+
+If a field is missing, make a reasonable guess.
+JSON:
+"""
+
+    response = ollama.chat(model="gemma:1b", messages=[{"role": "user", "content": prompt}])
+    raw = response['message']['content']
+
+    try:
+        data = json.loads(raw)
+        mt = datetime.datetime.strptime(data["meeting_time"], "%Y-%m-%d %H:%M")
+        return data["title"], data["participants"], mt, int(data["reminder_offset"])
+    except Exception as e:
+        print("⚠️ Parsing error:", e, "\nRaw response:", raw)
+        return None
+
+
+# ---------- CLI Loop ----------
+
+if __name__ == "__main__":
+    scheduler = Scheduler()
+    print("🧠 Meeting Scheduler (Gemma 1B + Ollama + Auto Save)\n")
+
+    while True:
+        text = input("\nEnter a meeting request (or 'exit'): ").strip()
+        if text.lower() == "exit":
+            print("Exiting scheduler.")
+            break
+
+        parsed = parse_meeting_with_gemma(text)
+        if parsed:
+            title, participants, meeting_time, reminder_offset = parsed
+            scheduler.add_meeting(title, participants, meeting_time, reminder_offset)
+            print(f"✅ Scheduled '{title}' at {meeting_time} "
+                  f"(reminder {reminder_offset} min before)")
+            scheduler.show_schedule()
+        else:
+            print("❌ Could not parse request. Try again.")
+
+        print("\nScheduler running... waiting for alerts.\n")
+        time.sleep(1)
